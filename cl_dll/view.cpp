@@ -78,6 +78,11 @@ cvar_t	*v_centerspeed;
 cvar_t	*cl_bobcycle;
 cvar_t	*cl_bob;
 cvar_t	*cl_bobup;
+cvar_t	*cl_bobstyle;
+cvar_t	*cl_bobamt_vert;
+cvar_t	*cl_bobamt_lat;
+cvar_t	*cl_bob_lower_amt;
+cvar_t	*cl_bob_camera;
 cvar_t	*cl_waterdist;
 cvar_t	*cl_chasedist;
 cvar_t	*cl_weaponlag;
@@ -197,6 +202,99 @@ float V_CalcBob ( struct ref_params_s *pparams )
 	return bob;
 
 }
+
+// ---- CS:GO style viewmodel bob (ported from csldr, cl_bobstyle 2) ----
+static struct
+{
+	float bobTime;
+	float lastBobTime;
+	float lastSpeed;
+	float vertBob;
+	float horBob;
+} g_bobVars;
+
+static float BobClamp( float v, float lo, float hi )
+{
+	return v < lo ? lo : ( v > hi ? hi : v );
+}
+
+static void V_CalcBob_CSGO( struct ref_params_s *pparams )
+{
+	float speed, maxSpeedDelta, lowerAmt, bobOffset, bobCycle, bobScale, cycle;
+	float bobup = cl_bobup->value;
+
+	if ( cl_bobcycle->value <= 0.0f || bobup <= 0.0f || bobup >= 1.0f )
+	{
+		g_bobVars.vertBob = g_bobVars.horBob = 0.0f;
+		return;
+	}
+
+	// map change / first frame: time restarted, resync
+	if ( pparams->time < g_bobVars.lastBobTime || g_bobVars.lastBobTime == 0.0f )
+		g_bobVars.lastBobTime = pparams->time;
+
+	speed = sqrt( pparams->simvel[0] * pparams->simvel[0] + pparams->simvel[1] * pparams->simvel[1] );
+
+	maxSpeedDelta = ( pparams->time - g_bobVars.lastBobTime ) * 620.0f;
+	if ( maxSpeedDelta < 0.0f ) maxSpeedDelta = 0.0f;
+
+	speed = BobClamp( speed, g_bobVars.lastSpeed - maxSpeedDelta, g_bobVars.lastSpeed + maxSpeedDelta );
+	speed = BobClamp( speed, -320.0f, 320.0f );
+	g_bobVars.lastSpeed = speed;
+
+	lowerAmt = cl_bob_lower_amt->value * ( speed * 0.001f );
+
+	bobOffset = speed / 320.0f;
+
+	g_bobVars.bobTime += ( pparams->time - g_bobVars.lastBobTime ) * bobOffset;
+	g_bobVars.lastBobTime = pparams->time;
+
+	// scaled by 1.25 so cs 1.6's default cl_bobcycle (0.8) looks right
+	bobCycle = ( ( ( 1000.0f - 150.0f ) / 3.5f ) * 0.001f ) * cl_bobcycle->value * 1.25f;
+
+	cycle = g_bobVars.bobTime - (int)( g_bobVars.bobTime / bobCycle ) * bobCycle;
+	cycle /= bobCycle;
+
+	if ( cycle < bobup )
+		cycle = (float)M_PI * cycle / bobup;
+	else
+		cycle = (float)M_PI + (float)M_PI * ( cycle - bobup ) / ( 1.0f - bobup );
+
+	bobScale = 0.00625f;
+	if ( pparams->onground == -1 )
+		bobScale = 0.00125f;
+
+	g_bobVars.vertBob = speed * ( bobScale * cl_bobamt_vert->value );
+	g_bobVars.vertBob = g_bobVars.vertBob * 0.3f + g_bobVars.vertBob * 0.7f * sinf( cycle );
+	g_bobVars.vertBob = BobClamp( g_bobVars.vertBob - lowerAmt, -8.0f, 4.0f );
+
+	cycle = g_bobVars.bobTime - (int)( g_bobVars.bobTime / bobCycle * 2 ) * bobCycle * 2;
+	cycle /= bobCycle * 2;
+
+	if ( cycle < bobup )
+		cycle = (float)M_PI * cycle / bobup;
+	else
+		cycle = (float)M_PI + (float)M_PI * ( cycle - bobup ) / ( 1.0f - bobup );
+
+	g_bobVars.horBob = speed * ( bobScale * cl_bobamt_lat->value );
+	g_bobVars.horBob = g_bobVars.horBob * 0.3f + g_bobVars.horBob * 0.7f * sinf( cycle );
+	g_bobVars.horBob = BobClamp( g_bobVars.horBob, -7.0f, 4.0f );
+}
+
+static void V_AddBob_CSGO( struct ref_params_s *pparams, float *origin )
+{
+	int i;
+
+	V_CalcBob_CSGO( pparams );
+
+	for ( i = 0; i < 3; i++ )
+	{
+		origin[i] += g_bobVars.vertBob * 0.4f * pparams->forward[i];
+		origin[i] += g_bobVars.horBob * 0.2f * pparams->right[i];
+	}
+	origin[2] += g_bobVars.vertBob * 0.1f;
+}
+// ---- end CS:GO style bob ----
 
 /*
 ===============
@@ -715,7 +813,9 @@ void V_CalcNormalRefdef ( struct ref_params_s *pparams )
 
 	// refresh position
 	VectorCopy ( pparams->simorg, pparams->vieworg );
-	pparams->vieworg[2] += ( bob );
+	const bool csgoBob = ( (int)cl_bobstyle->value == 2 );
+	if ( !csgoBob && cl_bob_camera->value )
+		pparams->vieworg[2] += ( bob );
 	VectorAdd( pparams->vieworg, pparams->viewheight, pparams->vieworg );
 
 	if( pparams->health <= 0 )
@@ -865,16 +965,24 @@ void V_CalcNormalRefdef ( struct ref_params_s *pparams )
 	// Let the viewmodel shake at about 10% of the amplitude
 	gEngfuncs.V_ApplyShake( view->origin, view->angles, 0.9 );
 
-	for ( i = 0; i < 3; i++ )
+	if ( csgoBob )
 	{
-		view->origin[ i ] += bob * 0.4 * pparams->forward[ i ];
+		V_AddBob_CSGO( pparams, view->origin );
 	}
-	view->origin[2] += bob;
+	else
+	{
+		for ( i = 0; i < 3; i++ )
+		{
+			view->origin[ i ] += bob * 0.4 * pparams->forward[ i ];
+		}
+		if ( cl_bob_camera->value )
+			view->origin[2] += bob;
 
-	// throw in a little tilt.
-	view->angles[YAW]   -= bob * 0.5;
-	view->angles[ROLL]  -= bob * 1;
-	view->angles[PITCH] -= bob * 0.3;
+		// throw in a little tilt.
+		view->angles[YAW]   -= bob * 0.5;
+		view->angles[ROLL]  -= bob * 1;
+		view->angles[PITCH] -= bob * 0.3;
+	}
 
 	// pushing the view origin down off of the same X/Z plane as the ent's origin will give the
 	// gun a very nice 'shifting' effect when the player looks up/down. If there is a problem
@@ -1885,6 +1993,11 @@ void V_Init (void)
 	cl_bobcycle			= gEngfuncs.pfnRegisterVariable( "cl_bobcycle","0.8", 0 );// best default for my experimental gun wag (sjb)
 	cl_bob				= gEngfuncs.pfnRegisterVariable( "cl_bob","0.01", FCVAR_ARCHIVE );// best default for my experimental gun wag (sjb)
 	cl_bobup			= gEngfuncs.pfnRegisterVariable( "cl_bobup","0.5", 0 );
+	cl_bobstyle			= gEngfuncs.pfnRegisterVariable( "cl_bobstyle", "0", FCVAR_ARCHIVE );
+	cl_bobamt_vert		= gEngfuncs.pfnRegisterVariable( "cl_bobamt_vert", "0.13", FCVAR_ARCHIVE );
+	cl_bobamt_lat		= gEngfuncs.pfnRegisterVariable( "cl_bobamt_lat", "0.32", FCVAR_ARCHIVE );
+	cl_bob_lower_amt	= gEngfuncs.pfnRegisterVariable( "cl_bob_lower_amt", "8", FCVAR_ARCHIVE );
+	cl_bob_camera		= gEngfuncs.pfnRegisterVariable( "cl_bob_camera", "1", FCVAR_ARCHIVE );
 	cl_waterdist		= gEngfuncs.pfnRegisterVariable( "cl_waterdist","4", 0 );
 	cl_chasedist		= gEngfuncs.pfnRegisterVariable( "cl_chasedist","112", 0 );
 
