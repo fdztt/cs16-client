@@ -28,6 +28,7 @@
 #include <string.h>
 #include "strl.h"
 #include "eventscripts.h"
+#include "corpse_physics.h"
 
 #include "draw_util.h"
 
@@ -509,6 +510,7 @@ int CHudHealth :: MsgFunc_ClCorpse(const char *pszName, int iSize, void *pbuf)
 
 		strlcpy( szModel, sPlayerModelFiles[modelidx], sizeof( szModel ) );
 	}
+	g_iCorpsePlayerID = playerID;
 	CreateCorpse( origin, angles, szModel, delay, seq, classID );
 	return 0;
 }

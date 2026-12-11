@@ -34,6 +34,7 @@
 #include "kbutton.h"
 #include "input.h"
 #include "com_weapons.h"
+#include "corpse_physics.h"
 
 #ifndef M_PI
 #define M_PI		3.14159265358979323846	// matches value in gcc v2 math.h
@@ -83,6 +84,8 @@ cvar_t	*cl_bobamt_vert;
 cvar_t	*cl_bobamt_lat;
 cvar_t	*cl_bob_lower_amt;
 cvar_t	*cl_bob_camera;
+cvar_t	*cl_bob_sway;
+cvar_t	*cl_bob_jump;
 cvar_t	*cl_waterdist;
 cvar_t	*cl_chasedist;
 cvar_t	*cl_weaponlag;
@@ -211,6 +214,7 @@ static struct
 	float lastSpeed;
 	float vertBob;
 	float horBob;
+	float groundFade;	// 1 on ground, 0 in the air (bob stops while airborne)
 } g_bobVars;
 
 static float BobClamp( float v, float lo, float hi )
@@ -220,7 +224,7 @@ static float BobClamp( float v, float lo, float hi )
 
 static void V_CalcBob_CSGO( struct ref_params_s *pparams )
 {
-	float speed, maxSpeedDelta, lowerAmt, bobOffset, bobCycle, bobScale, cycle;
+	float speed, maxSpeedDelta, lowerAmt, bobOffset, bobCycle, bobScale, cycle, bobDt, fadeTarget;
 	float bobup = cl_bobup->value;
 
 	if ( cl_bobcycle->value <= 0.0f || bobup <= 0.0f || bobup >= 1.0f )
@@ -246,7 +250,11 @@ static void V_CalcBob_CSGO( struct ref_params_s *pparams )
 
 	bobOffset = speed / 320.0f;
 
-	g_bobVars.bobTime += ( pparams->time - g_bobVars.lastBobTime ) * bobOffset;
+	bobDt = pparams->time - g_bobVars.lastBobTime;
+
+	// the bob cycle only advances on the ground, so it freezes while jumping
+	if ( pparams->onground != -1 )
+		g_bobVars.bobTime += bobDt * bobOffset;
 	g_bobVars.lastBobTime = pparams->time;
 
 	// scaled by 1.25 so cs 1.6's default cl_bobcycle (0.8) looks right
@@ -261,8 +269,6 @@ static void V_CalcBob_CSGO( struct ref_params_s *pparams )
 		cycle = (float)M_PI + (float)M_PI * ( cycle - bobup ) / ( 1.0f - bobup );
 
 	bobScale = 0.00625f;
-	if ( pparams->onground == -1 )
-		bobScale = 0.00125f;
 
 	g_bobVars.vertBob = speed * ( bobScale * cl_bobamt_vert->value );
 	g_bobVars.vertBob = g_bobVars.vertBob * 0.3f + g_bobVars.vertBob * 0.7f * sinf( cycle );
@@ -279,9 +285,102 @@ static void V_CalcBob_CSGO( struct ref_params_s *pparams )
 	g_bobVars.horBob = speed * ( bobScale * cl_bobamt_lat->value );
 	g_bobVars.horBob = g_bobVars.horBob * 0.3f + g_bobVars.horBob * 0.7f * sinf( cycle );
 	g_bobVars.horBob = BobClamp( g_bobVars.horBob, -7.0f, 4.0f );
+
+	// in the air the run bob stops almost instantly, and eases back in after landing
+	fadeTarget = ( pparams->onground != -1 ) ? 1.0f : 0.0f;
+	g_bobVars.groundFade += ( fadeTarget - g_bobVars.groundFade ) * BobClamp( bobDt * ( fadeTarget > g_bobVars.groundFade ? 12.0f : 40.0f ), 0.0f, 1.0f );
+	g_bobVars.vertBob *= g_bobVars.groundFade;
+	g_bobVars.horBob *= g_bobVars.groundFade;
 }
 
-static void V_AddBob_CSGO( struct ref_params_s *pparams, float *origin )
+// ---- CS:GO style viewmodel motion: camera sway + jump/fall/land ----
+static struct
+{
+	int   inited;
+	float lastTime;
+	float lastYaw, lastPitch;
+	float swayX, swayY;          // smoothed sway offsets (right / up)
+	int   wasOnGround;
+	float lastVz;
+	float airOffset;             // weapon lags while rising / floats while falling
+	float landOffset, landVel;   // landing dip (damped spring)
+} g_vmMotion;
+
+static float V_AngleDelta( float a, float b )
+{
+	float d = a - b;
+	while ( d > 180.0f ) d -= 360.0f;
+	while ( d < -180.0f ) d += 360.0f;
+	return d;
+}
+
+static void V_AddMotion_CSGO( struct ref_params_s *pparams, float *origin, float *angles )
+{
+	float dt = pparams->frametime;
+	float swayAmt = cl_bob_sway->value;
+	float jumpAmt = cl_bob_jump->value;
+	float yaw = pparams->cl_viewangles[YAW];
+	float pitch = pparams->cl_viewangles[PITCH];
+	int onGround = ( pparams->onground != -1 );
+	float vz = pparams->simvel[2];
+	float sx, sy, z;
+	int i;
+
+	// first frame, map change or long stall: resync
+	if ( !g_vmMotion.inited || pparams->time < g_vmMotion.lastTime || dt > 0.25f )
+	{
+		memset( &g_vmMotion, 0, sizeof( g_vmMotion ) );
+		g_vmMotion.inited = 1;
+		g_vmMotion.lastYaw = yaw;
+		g_vmMotion.lastPitch = pitch;
+		g_vmMotion.wasOnGround = onGround;
+		g_vmMotion.lastVz = vz;
+		g_vmMotion.lastTime = pparams->time;
+		return;
+	}
+
+	if ( dt > 0.0f )	// not paused
+	{
+		float yawVel = BobClamp( V_AngleDelta( yaw, g_vmMotion.lastYaw ) / dt, -720.0f, 720.0f );
+		float pitchVel = BobClamp( V_AngleDelta( pitch, g_vmMotion.lastPitch ) / dt, -720.0f, 720.0f );
+		float k = BobClamp( dt * 14.0f, 0.0f, 1.0f );
+		float airTarget = 0.0f;
+		float sdt = BobClamp( dt, 0.0f, 0.05f );
+
+		// camera sway: weapon trails behind the view while turning
+		g_vmMotion.swayX += ( BobClamp( yawVel * 0.006f, -2.5f, 2.5f ) - g_vmMotion.swayX ) * k;
+		g_vmMotion.swayY += ( BobClamp( pitchVel * 0.006f, -2.5f, 2.5f ) - g_vmMotion.swayY ) * k;
+
+		// in the air: weapon lags down while rising, floats up while falling
+		if ( !onGround )
+			airTarget = BobClamp( -vz * 0.005f, -2.0f, 2.0f );
+		g_vmMotion.airOffset += ( airTarget - g_vmMotion.airOffset ) * BobClamp( dt * 10.0f, 0.0f, 1.0f );
+
+		// landing: kick the weapon down, a damped spring brings it back
+		if ( onGround && !g_vmMotion.wasOnGround && g_vmMotion.lastVz < -150.0f )
+			g_vmMotion.landVel -= 60.0f * BobClamp( -g_vmMotion.lastVz / 500.0f, 0.0f, 1.2f );
+
+		g_vmMotion.landVel += ( -120.0f * g_vmMotion.landOffset - 14.0f * g_vmMotion.landVel ) * sdt;
+		g_vmMotion.landOffset = BobClamp( g_vmMotion.landOffset + g_vmMotion.landVel * sdt, -3.0f, 3.0f );
+
+		g_vmMotion.wasOnGround = onGround;
+		g_vmMotion.lastVz = vz;
+		g_vmMotion.lastYaw = yaw;
+		g_vmMotion.lastPitch = pitch;
+		g_vmMotion.lastTime = pparams->time;
+	}
+
+	sx = g_vmMotion.swayX * swayAmt;
+	sy = g_vmMotion.swayY * swayAmt;
+	z = ( g_vmMotion.airOffset + g_vmMotion.landOffset ) * jumpAmt;
+
+	for ( i = 0; i < 3; i++ )
+		origin[i] += pparams->right[i] * sx + pparams->up[i] * ( sy + z );
+
+	angles[ROLL] += sx * 1.5f;
+}
+
+static void V_AddBob_CSGO( struct ref_params_s *pparams, float *origin, float *angles )
 {
 	int i;
 
@@ -293,6 +392,8 @@ static void V_AddBob_CSGO( struct ref_params_s *pparams, float *origin )
 		origin[i] += g_bobVars.horBob * 0.2f * pparams->right[i];
 	}
 	origin[2] += g_bobVars.vertBob * 0.1f;
+
+	V_AddMotion_CSGO( pparams, origin, angles );
 }
 // ---- end CS:GO style bob ----
 
@@ -811,6 +912,8 @@ void V_CalcNormalRefdef ( struct ref_params_s *pparams )
 	// model origin for the view
 	bob = V_CalcBob ( pparams );
 
+	CorpsePhysics_Track();
+
 	// refresh position
 	VectorCopy ( pparams->simorg, pparams->vieworg );
 	const bool csgoBob = ( (int)cl_bobstyle->value == 2 );
@@ -967,7 +1070,7 @@ void V_CalcNormalRefdef ( struct ref_params_s *pparams )
 
 	if ( csgoBob )
 	{
-		V_AddBob_CSGO( pparams, view->origin );
+		V_AddBob_CSGO( pparams, view->origin, view->angles );
 	}
 	else
 	{
@@ -1998,6 +2101,10 @@ void V_Init (void)
 	cl_bobamt_lat		= gEngfuncs.pfnRegisterVariable( "cl_bobamt_lat", "0.32", FCVAR_ARCHIVE );
 	cl_bob_lower_amt	= gEngfuncs.pfnRegisterVariable( "cl_bob_lower_amt", "8", FCVAR_ARCHIVE );
 	cl_bob_camera		= gEngfuncs.pfnRegisterVariable( "cl_bob_camera", "1", FCVAR_ARCHIVE );
+	cl_bob_sway			= gEngfuncs.pfnRegisterVariable( "cl_bob_sway", "1", FCVAR_ARCHIVE );
+	cl_bob_jump			= gEngfuncs.pfnRegisterVariable( "cl_bob_jump", "1", FCVAR_ARCHIVE );
+
+	CorpsePhysics_Init();
 	cl_waterdist		= gEngfuncs.pfnRegisterVariable( "cl_waterdist","4", 0 );
 	cl_chasedist		= gEngfuncs.pfnRegisterVariable( "cl_chasedist","112", 0 );
 
