@@ -23,6 +23,7 @@
 #include "pm_materials.h"
 
 #include "eventscripts.h"
+#include "corpse_physics.h"
 #include "ev_hldm.h"
 
 #include "r_efx.h"
@@ -751,6 +752,9 @@ void CreateCorpse(Vector vOrigin, Vector vAngles, const char *pModel, float flAn
 		model->hitcallback = HitBody;
 		model->bounceFactor = 0.0f;
 		model->die = gEngfuncs.GetClientTime() + gEngfuncs.pfnGetCvarFloat("cl_corpsestay") + 9.0f;
+
+		// gravity, world collision and sliding for the body (cl_corpse_physics)
+		CorpsePhysics_Attach( model );
 		//model->entity.curstate.renderfx = kRenderFxDeadPlayer;
 		//model->entity.curstate.fuser4 = gHUD.m_flTime;
 
